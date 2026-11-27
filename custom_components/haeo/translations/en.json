@@ -655,13 +655,13 @@
       "abort": { "reconfigure_successful": "Configuration updated successfully" }
     },
     "thermal_store": {
-      "flow_title": "Thermal store (shadow)",
-      "entry_type": "Thermal store (shadow)",
-      "initiate_flow": { "user": "Add thermal store (shadow)", "reconfigure": "Thermal store (shadow)" },
+      "flow_title": "Thermal store",
+      "entry_type": "Thermal store",
+      "initiate_flow": { "user": "Add thermal store", "reconfigure": "Thermal store" },
       "step": {
         "user": {
           "title": "Thermal store (forecast only)",
-          "description": "Use a separate shadow hub. This experimental model has no appliance commands. Thermal capacity, COP and draw are estimates until calibrated.",
+          "description": "This experimental model has no appliance commands. Thermal capacity, COP and draw are estimates until calibrated.",
           "data": { "connection": "Connection", "name": "Name" },
           "sections": {
             "element": {
@@ -699,7 +699,7 @@
         "required": "Choose an entity or enter a value for every required field in this section"
       },
       "abort": { "reconfigure_successful": "Configuration updated successfully" },
-      "title": "Thermal store (shadow)"
+      "title": "Thermal store"
     }
   },
   "common": {
