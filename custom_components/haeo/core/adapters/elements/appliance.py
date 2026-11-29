@@ -5,17 +5,26 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal
 
+import numpy as np
+from numpy.typing import NDArray
+
 from custom_components.haeo.core.adapters.output_utils import expect_output_data
 from custom_components.haeo.core.const import ConnectivityLevel
 from custom_components.haeo.core.model import ModelElementConfig, ModelOutputName, ModelOutputValue
 from custom_components.haeo.core.model.const import OutputType
 from custom_components.haeo.core.model.element import ELEMENT_POWER_BALANCE
-from custom_components.haeo.core.model.elements import MODEL_ELEMENT_TYPE_APPLIANCE, MODEL_ELEMENT_TYPE_CONNECTION
+from custom_components.haeo.core.model.elements import (
+    MODEL_ELEMENT_TYPE_APPLIANCE,
+    MODEL_ELEMENT_TYPE_CONNECTION,
+    ApplianceElementConfig,
+)
 from custom_components.haeo.core.model.output_data import OutputData
 from custom_components.haeo.core.schema import extract_connection_target
 from custom_components.haeo.core.schema.elements import ElementType
 from custom_components.haeo.core.schema.elements.appliance import (
     CONF_ARMED,
+    CONF_DEADLINE_HOURS,
+    CONF_DEADLINE_MASK,
     CONF_DURATION,
     CONF_ENERGY,
     CONF_IN_WINDOW,
@@ -23,6 +32,7 @@ from custom_components.haeo.core.schema.elements.appliance import (
     SECTION_SCHEDULE,
     SECTION_WINDOW,
     ApplianceConfigData,
+    WindowData,
 )
 from custom_components.haeo.core.schema.elements.buffer import CONF_LOADS, BufferRole
 from custom_components.haeo.core.schema.sections import CONF_CONNECTION
@@ -82,17 +92,22 @@ class ApplianceAdapter:
         name = config["name"]
         schedule = config[SECTION_SCHEDULE]
         window = config[SECTION_WINDOW]
+        in_window = window[CONF_IN_WINDOW]
+        appliance_element: ApplianceElementConfig = {
+            "element_type": MODEL_ELEMENT_TYPE_APPLIANCE,
+            "name": name,
+            "is_source": False,
+            "is_sink": True,
+            "in_window": in_window,
+            "energy": float(schedule[CONF_ENERGY]),
+            "duration": float(schedule[CONF_DURATION]),
+            "armed": bool(schedule[CONF_ARMED]),
+        }
+        deadline_mask = window.get(CONF_DEADLINE_MASK)
+        if deadline_mask is not None:
+            appliance_element["deadline_mask"] = deadline_mask
         return [
-            {
-                "element_type": MODEL_ELEMENT_TYPE_APPLIANCE,
-                "name": name,
-                "is_source": False,
-                "is_sink": True,
-                "in_window": window[CONF_IN_WINDOW],
-                "energy": float(schedule[CONF_ENERGY]),
-                "duration": float(schedule[CONF_DURATION]),
-                "armed": bool(schedule[CONF_ARMED]),
-            },
+            appliance_element,
             {
                 "element_type": MODEL_ELEMENT_TYPE_CONNECTION,
                 "name": f"{name}:connection",
@@ -124,6 +139,8 @@ class ApplianceAdapter:
         count = len(window[CONF_IN_WINDOW])
         blocks = _fitting_blocks(
             in_window=tuple(float(value) for value in window[CONF_IN_WINDOW]),
+            deadline_mask=tuple(float(value) for value in _deadline_mask(window, count)),
+            deadline=_deadline_hours(window),
             prices=_node_price(model_outputs, config, count),
             widths=_period_widths(periods, count),
             energy=float(schedule[CONF_ENERGY]),
@@ -181,6 +198,8 @@ class ApplianceAdapter:
             energy = float(schedule[CONF_ENERGY]) if armed else 0.0
             power, start = _commit_run(
                 in_window=tuple(float(value) for value in window[CONF_IN_WINDOW]),
+                deadline_mask=tuple(float(value) for value in _deadline_mask(window, period_count)),
+                deadline=_deadline_hours(window),
                 prices=_node_price(model_outputs, config, period_count),
                 widths=widths,
                 energy=energy,
@@ -234,9 +253,22 @@ def _period_widths(periods: Sequence[float], count: int) -> tuple[float, ...]:
     return widths
 
 
+def _deadline_mask(window: WindowData, count: int) -> NDArray[np.float64]:
+    """Return the configured deadline mask, all-open when no deadline is configured."""
+    mask = window.get(CONF_DEADLINE_MASK)
+    return mask.astype(np.float64) if mask is not None else np.ones(count)
+
+
+def _deadline_hours(window: WindowData) -> float:
+    """Return the configured deadline in hours, unlimited when none is configured."""
+    return window.get(CONF_DEADLINE_HOURS, float("inf"))
+
+
 def _fitting_blocks(
     *,
     in_window: Sequence[float],
+    deadline_mask: Sequence[float],
+    deadline: float,
     prices: Sequence[float],
     widths: Sequence[float],
     energy: float,
@@ -244,23 +276,28 @@ def _fitting_blocks(
 ) -> list[tuple[tuple[float, ...], int, float]]:
     """Return every block that fits, as its per-period power, its start, and its cost, cheapest first.
 
-    A tie in cost goes to the earlier start, so the first block of the list is
-    the one to run when the network can supply any of them.
+    A block fits only when it starts inside the deadline and finishes by it, so
+    the run cannot float past the deadline to a later day's free window. A tie
+    in cost goes to the earlier start, so the first block of the list is the
+    one to run when the network can supply any of them.
     """
     count = len(widths)
     if energy <= 0.0 or duration <= 0.0 or count == 0:
         return []
 
+    offsets = _start_offsets(widths)
     power = energy / duration
     blocks: list[tuple[float, int, tuple[float, ...]]] = []
     for start in range(count):
+        if offsets[start] + duration > deadline + _FIT_EPSILON:
+            continue
         remaining = duration
         fractions = [0.0] * count
         cost = 0.0
         index = start
         while index < count and remaining > _FIT_EPSILON:
             width = widths[index]
-            if width <= _FIT_EPSILON or in_window[index] <= _WINDOW_OPEN:
+            if width <= _FIT_EPSILON or in_window[index] <= _WINDOW_OPEN or deadline_mask[index] <= _WINDOW_OPEN:
                 break
             take = min(remaining, width)
             fractions[index] = take / width
@@ -275,16 +312,36 @@ def _fitting_blocks(
     return [(fractions, start, cost) for cost, start, fractions in blocks]
 
 
+def _start_offsets(widths: Sequence[float]) -> tuple[float, ...]:
+    """Return the start offset in hours of each period from the first, from cumulative widths."""
+    offsets: list[float] = []
+    running = 0.0
+    for width in widths:
+        offsets.append(running)
+        running += width
+    return tuple(offsets)
+
+
 def _commit_run(
     *,
     in_window: Sequence[float],
+    deadline_mask: Sequence[float],
+    deadline: float,
     prices: Sequence[float],
     widths: Sequence[float],
     energy: float,
     duration: float,
 ) -> tuple[tuple[float, ...], int | None]:
     """Return the committed per-period power and the start period of the cheapest fitting block."""
-    blocks = _fitting_blocks(in_window=in_window, prices=prices, widths=widths, energy=energy, duration=duration)
+    blocks = _fitting_blocks(
+        in_window=in_window,
+        deadline_mask=deadline_mask,
+        deadline=deadline,
+        prices=prices,
+        widths=widths,
+        energy=energy,
+        duration=duration,
+    )
     if not blocks:
         return (0.0,) * len(widths), None
     power, start, _cost = blocks[0]

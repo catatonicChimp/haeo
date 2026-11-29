@@ -4,6 +4,7 @@ from typing import ClassVar
 
 from custom_components.haeo.core.schema.elements.appliance import (
     CONF_ARMED,
+    CONF_DEADLINE_HOURS,
     CONF_DURATION,
     CONF_EARLIEST_START,
     CONF_ENERGY,
@@ -28,7 +29,7 @@ class ApplianceSubentryFlowHandler(ConnectedElementSubentryFlow):
         ),
         SectionDefinition(
             key=SECTION_WINDOW,
-            fields=(CONF_EARLIEST_START, CONF_LATEST_FINISH),
+            fields=(CONF_EARLIEST_START, CONF_LATEST_FINISH, CONF_DEADLINE_HOURS),
             collapsed=False,
         ),
     )
