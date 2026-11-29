@@ -26,6 +26,7 @@ from custom_components.haeo.core.schema.elements.element_type import ElementType
 from custom_components.haeo.core.schema.entity_value import is_entity_value
 from custom_components.haeo.core.schema.field_hints import (
     FieldHint,
+    extract_deadline_hints,
     extract_field_hints,
     extract_list_field_hints,
     extract_window_hints,
@@ -283,6 +284,37 @@ def _apply_window_hints(
         )
 
 
+def _deadline_mask(forecast_times: Sequence[float], deadline: float | None) -> NDArray[np.float64]:
+    """Return 1 for each period whose start lies inside the deadline, 0 for the rest.
+
+    The deadline is read from the solve's reference time, the first boundary, so
+    a period belongs by how many hours its start lies beyond it. An absent
+    deadline leaves every period open, so an appliance with none keeps the
+    whole horizon.
+    """
+    count = max(len(forecast_times) - 1, 0)
+    if deadline is None:
+        return np.ones(count)
+    now = forecast_times[0]
+    offsets = np.asarray(
+        [(start - now) / 3600.0 for start in forecast_times[:-1]],
+        dtype=np.float64,
+    )
+    return (offsets < deadline).astype(np.float64)
+
+
+def _apply_deadline_hints(
+    loaded: dict[str, object], element_type: ElementType, forecast_times: Sequence[float]
+) -> None:
+    """Write each section's derived deadline mask into the loaded config."""
+    for section_name, deadline in extract_deadline_hints(ELEMENT_CONFIG_SCHEMAS[element_type]).items():
+        section = _section_dict(loaded, section_name)
+        section[deadline.target] = _deadline_mask(
+            forecast_times,
+            _hour_of_day(section.get(deadline.hours)),
+        )
+
+
 def load_element_config_from_values(
     element_name: str,
     element_config: ElementConfigSchema,
@@ -352,6 +384,7 @@ def load_element_config_from_values(
                         loaded_section.pop(input_name, None)
 
     _apply_window_hints(loaded, element_type, forecast_times, time_zone=time_zone or UTC)
+    _apply_deadline_hints(loaded, element_type, forecast_times)
 
     list_hints = extract_list_field_hints(ELEMENT_CONFIG_SCHEMAS[element_type])
     for list_key, hints in list_hints.items():

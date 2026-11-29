@@ -171,6 +171,26 @@ class WindowHint:
 
 
 @dataclass(frozen=True, slots=True)
+class DeadlineHint:
+    """Derive a per-period deadline mask from a hours-from-now field of a section.
+
+    The deadline field is a constant the user configures: the run must finish
+    within that many hours of the solve's reference time, so an armed appliance
+    cannot float to a later day's free window. The mask is not an input; it is
+    written into the loaded config, one value per horizon period, marking 1
+    where the period starts inside ``[now, now + deadline]``.
+
+    Attributes:
+        hours: Field name of the deadline, in hours from now.
+        target: Field name that receives the derived mask.
+
+    """
+
+    hours: str
+    target: str
+
+
+@dataclass(frozen=True, slots=True)
 class ListFieldHints:
     """Wrapper for field hints within items of a list config field.
 
@@ -233,6 +253,28 @@ def extract_window_hints(schema_cls: type) -> dict[str, WindowHint]:
         if origin is Annotated:
             for arg in get_args(unwrapped_type)[1:]:
                 if isinstance(arg, WindowHint):
+                    result[section_key] = arg
+                    break
+
+    return result
+
+
+def extract_deadline_hints(schema_cls: type) -> dict[str, DeadlineHint]:
+    """Extract the deadline hints of a TypedDict's sections, keyed by section name."""
+    hints = get_type_hints(schema_cls, include_extras=True)
+    result: dict[str, DeadlineHint] = {}
+
+    for section_key, section_type in hints.items():
+        origin = get_origin(section_type)
+        if origin in (Required, NotRequired):
+            unwrapped_type = get_args(section_type)[0]
+            origin = get_origin(unwrapped_type)
+        else:
+            unwrapped_type = section_type
+
+        if origin is Annotated:
+            for arg in get_args(unwrapped_type)[1:]:
+                if isinstance(arg, DeadlineHint):
                     result[section_key] = arg
                     break
 

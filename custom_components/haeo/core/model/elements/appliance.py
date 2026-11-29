@@ -3,8 +3,8 @@
 An appliance is a load that consumes a fixed amount of energy in a single
 uninterrupted run of fixed length: a dishwasher, a washing machine, a tumble
 dryer. An external switch arms it. While armed, the plan must deliver the run's
-energy inside the allowed hours of the day; while disarmed, the appliance
-consumes nothing and has no planned start.
+energy inside the allowed hours of the day and within a deadline measured from
+now; while disarmed, the appliance consumes nothing and has no planned start.
 
 This is the continuous relaxation. Power may fill any allowed periods up to
 ``energy / duration``, so the optimization is free to spread the run across the
@@ -65,6 +65,7 @@ class ApplianceElementConfig(TypedDict):
     element_type: ApplianceElementTypeName
     name: str
     in_window: NDArray[np.float64]
+    deadline_mask: NotRequired[NDArray[np.float64]]
     energy: float
     duration: float
     armed: bool
@@ -77,14 +78,17 @@ class Appliance(NetworkElement[ApplianceOutputName]):
     """An armed load that must receive one run's energy inside its allowed hours.
 
     ``in_window`` is 1 in each period whose start hour lies inside the allowed
-    window and 0 elsewhere. ``energy`` is the energy one run takes in kWh and
+    window and 0 elsewhere. ``deadline_mask`` is 1 in each period whose start
+    lies inside the deadline from now and 0 elsewhere, and is 1 everywhere when
+    no deadline is configured. ``energy`` is the energy one run takes in kWh and
     ``duration`` its length in hours, so a period draws at most
     ``energy / duration`` kW. ``armed`` decides whether the run is required at
     all.
 
-    Power is never negative and is zero outside the window and while disarmed.
-    The energy of the whole horizon plus any shortfall equals the run's energy,
-    so the run fits the window or the shortfall reports how much of it does not.
+    Power is never negative and is zero outside the window, past the deadline,
+    and while disarmed. The energy of the whole horizon plus any shortfall
+    equals the run's energy, so the run fits the window and the deadline or the
+    shortfall reports how much of it does not.
 
     ``pinned_power`` is a committed run's power in each period, set by the
     coordinator after it chooses a block an actuator can follow. While it is
@@ -93,6 +97,7 @@ class Appliance(NetworkElement[ApplianceOutputName]):
     """
 
     in_window: TrackedParam[NDArray[np.float64]] = TrackedParam()
+    deadline_mask: TrackedParam[NDArray[np.float64]] = TrackedParam()
     energy: TrackedParam[float] = TrackedParam()
     duration: TrackedParam[float] = TrackedParam()
     armed: TrackedParam[bool] = TrackedParam()
@@ -108,6 +113,7 @@ class Appliance(NetworkElement[ApplianceOutputName]):
         energy: float,
         duration: float,
         armed: bool,
+        deadline_mask: NDArray[np.float64] | None = None,
         is_source: Literal[False] = False,
         is_sink: Literal[True] = True,
         inbound_tags: set[int] | None = None,
@@ -137,6 +143,7 @@ class Appliance(NetworkElement[ApplianceOutputName]):
             raise ValueError(msg)
 
         self.in_window = in_window
+        self.deadline_mask = deadline_mask if deadline_mask is not None else np.ones(self.n_periods)
         self.energy = energy
         self.duration = duration
         self.armed = armed
@@ -159,8 +166,8 @@ class Appliance(NetworkElement[ApplianceOutputName]):
 
     @constraint
     def appliance_power_limit(self) -> Rows:
-        """Constraint: a period draws at most the run's power, only inside the window, only while armed."""
-        available = self.in_window * (1.0 if self.armed else 0.0)
+        """Constraint: a period draws at most the run's power, only inside the window and deadline, only while armed."""
+        available = self.in_window * self.deadline_mask * (1.0 if self.armed else 0.0)
         return self.power <= self.max_power() * available
 
     @constraint
