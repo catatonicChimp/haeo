@@ -7,7 +7,7 @@ allowed hours leave available.
 """
 
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pytest
@@ -20,7 +20,7 @@ from custom_components.haeo.core.data.loader.config_loader import load_element_c
 from custom_components.haeo.core.model import ModelOutputName, Network, OutputData
 from custom_components.haeo.core.schema import as_connection_target
 from custom_components.haeo.core.schema.elements import ElementConfigData, ElementType
-from custom_components.haeo.core.schema.elements.appliance import ApplianceConfigData
+from custom_components.haeo.core.schema.elements.appliance import ApplianceConfigData, WindowData
 
 PERIOD_SECONDS = 3600.0
 
@@ -38,19 +38,24 @@ def _appliance(
     duration: float = 1.0,
     armed: bool = True,
     max_import: list[float] | None = None,
+    deadline_hours: float | None = None,
 ) -> tuple[dict[str, ElementConfigData], ApplianceConfigData]:
     """Build a switchboard, a priced grid, and an appliance connected to the switchboard."""
     periods = len(prices)
+    window: WindowData = {
+        "earliest_start": 0.0,
+        "latest_finish": 24.0,
+        "in_window": np.asarray(in_window if in_window is not None else [1.0] * periods),
+    }
+    if deadline_hours is not None:
+        window["deadline_hours"] = deadline_hours
+        window["deadline_mask"] = (np.arange(periods) < deadline_hours).astype(np.float64)
     appliance = ApplianceConfigData(
         name="Dishwasher",
         element_type=ElementType.APPLIANCE,
         connection=as_connection_target("Switchboard"),
         schedule={"armed": armed, "energy": energy, "duration": duration},
-        window={
-            "earliest_start": 0.0,
-            "latest_finish": 24.0,
-            "in_window": np.asarray(in_window if in_window is not None else [1.0] * periods),
-        },
+        window=window,
     )
     participants: dict[str, ElementConfigData] = {
         "Switchboard": {"element_type": ElementType.JUNCTION, "name": "Switchboard"},
@@ -137,6 +142,52 @@ def test_window_that_cannot_fit_the_run_reports_unavailable() -> None:
     assert values == pytest.approx((0.0, 0.0, 0.0))
     assert start is None
     assert available is False
+
+
+def _multiday_forecast_times(count: int) -> list[datetime]:
+    """Return one boundary datetime per period start across multiple days."""
+    return [datetime(2024, 1, 1, tzinfo=UTC) + timedelta(hours=hour) for hour in range(count + 1)]
+
+
+def _committed_plan(
+    participants: dict[str, ElementConfigData], appliance: ApplianceConfigData, period_count: int
+) -> tuple[tuple[float, ...], datetime | None]:
+    """Solve the network and return the committed power and planned start across a multi-day horizon."""
+    network = build_network("shadow", participants, [PERIOD_SECONDS] * period_count)
+    network.optimize()
+    outputs = {name: element.outputs() for name, element in network.elements.items()}
+    device = adapter.outputs(
+        "Dishwasher",
+        outputs,
+        config=appliance,
+        periods=tuple(float(period) for period in network.periods),
+        forecast_times=_multiday_forecast_times(period_count),
+    )[ElementType.APPLIANCE]
+    start = device["appliance_planned_start"].state
+    return device["appliance_power"].values, start if isinstance(start, datetime) else None
+
+
+def test_deadline_schedules_today_over_a_free_window_on_day_three() -> None:
+    """A one-day deadline forces the run today at a paid price rather than waiting for free power."""
+    prices = [0.10] * 24 + [0.50] * 24 + [0.00] * 24
+    participants, appliance = _appliance(prices=prices, deadline_hours=24.0)
+
+    power, start = _committed_plan(participants, appliance, len(prices))
+
+    assert start == datetime(2024, 1, 1, 0, tzinfo=UTC)
+    assert power[0] == pytest.approx(1.0)
+    assert sum(power[48:]) == pytest.approx(0.0)
+
+
+def test_extended_deadline_waits_for_the_free_window_on_day_three() -> None:
+    """A week-long deadline lets the run defer to the free power on day three."""
+    prices = [0.10] * 24 + [0.50] * 24 + [0.00] * 24
+    participants, appliance = _appliance(prices=prices, deadline_hours=168.0)
+
+    power, start = _committed_plan(participants, appliance, len(prices))
+
+    assert start == datetime(2024, 1, 3, 0, tzinfo=UTC)
+    assert sum(power[:48]) == pytest.approx(0.0)
 
 
 def _window_mask(earliest: float, latest: float, hours: list[int]) -> list[float]:

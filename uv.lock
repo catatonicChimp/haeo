@@ -991,7 +991,7 @@ wheels = [
 
 [[package]]
 name = "haeo"
-version = "0.5.1.dev5"
+version = "0.5.1.dev6"
 source = { editable = "." }
 dependencies = [
     { name = "highspy" },
